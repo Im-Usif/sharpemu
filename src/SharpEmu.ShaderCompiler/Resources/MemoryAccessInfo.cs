@@ -108,6 +108,8 @@ public sealed class MemoryAccessInfo
     public bool Slc { get; init; }
     public bool IndexEnabled { get; init; }
     public bool OffsetEnabled { get; init; }
+    // How far into its record an indexed buffer access reaches, without a limit when a register adds to its offset.
+    public uint RecordExtent { get; init; }
     public bool PlanningOnly { get; set; }
     internal bool ReadAfterWrite { get; set; }
     // A scalar read the shader makes itself although the host could: its value counts as unknown to the host.
@@ -140,7 +142,7 @@ public sealed class MemoryAccessInfo
         ImageClass == other.ImageClass && NeedsSampler == other.NeedsSampler && AddressIsFull == other.AddressIsFull &&
         DataSigned == other.DataSigned && Typed == other.Typed && Formatted == other.Formatted &&
         ImageHasMip == other.ImageHasMip && ImageRawLoad == other.ImageRawLoad && ImageR128 == other.ImageR128 && Glc == other.Glc && Slc == other.Slc &&
-        IndexEnabled == other.IndexEnabled && OffsetEnabled == other.OffsetEnabled &&
+        IndexEnabled == other.IndexEnabled && OffsetEnabled == other.OffsetEnabled && RecordExtent == other.RecordExtent &&
         Resource == other.Resource && Sampler == other.Sampler && PlanningOnly == other.PlanningOnly && DeviceOnly == other.DeviceOnly &&
         DeviceDescriptor == other.DeviceDescriptor && AddressSpace == other.AddressSpace;
 }
@@ -259,6 +261,8 @@ public sealed class MemoryAccessTable
             Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out dataFormat, out numberFormat);
         }
 
+        var addsRegister = control.OffsetEnabled || instruction.Sources.Count > 2 && instruction.Sources[2] is not
+            { Kind: Gen5OperandKind.EncodedConstant, Value: 128 or NullScalarRegister };
         return new MemoryAccessInfo
         {
             Pc = instruction.Pc,
@@ -278,6 +282,8 @@ public sealed class MemoryAccessTable
             Slc = control.Slc,
             IndexEnabled = control.IndexEnabled,
             OffsetEnabled = control.OffsetEnabled,
+            RecordExtent = !control.IndexEnabled ? 0 : addsRegister ? uint.MaxValue
+                : (uint)control.OffsetBytes + Math.Max(control.DwordCount, 1u) * sizeof(uint),
         };
     }
 
