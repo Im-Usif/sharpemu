@@ -904,6 +904,7 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in partlyWritten ?? [])
         {
             GuestSpan range;
+            long written;
             using (var held = _lock.Hold())
             {
                 if (_slots.TryGet(imageIdentifier) is not { IsGpuModified: true } image)
@@ -913,7 +914,7 @@ public sealed partial class GuestImageCache
                     continue;
                 }
 
-                range = image.Description.Data;
+                (range, written) = (image.Description.Data, image.GpuWriteSequence);
             }
 
             var partial = address > range.Address || address + size < range.Address + range.Size;
@@ -937,7 +938,7 @@ public sealed partial class GuestImageCache
 
             if (SharpEmu.HLE.BranchPathCounters.Enabled)
                 GuestBufferCache.LastWriteBackRefusal = null;
-            if (_bufferCache.ObtainBufferForImageWriteBack(range.Address, range.Size) is not { } buffer)
+            if (_bufferCache.ObtainBufferForImageWriteBack(range.Address, range.Size, written) is not { } buffer)
             {
                 if (SharpEmu.HLE.BranchPathCounters.Enabled)
                 {
