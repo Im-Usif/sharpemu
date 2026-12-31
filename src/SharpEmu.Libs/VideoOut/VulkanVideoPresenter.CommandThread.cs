@@ -1753,7 +1753,7 @@ internal static partial class VulkanVideoPresenter
                     if (watchHead)
                     {
                         NoteHeadWait(joined && slice.HeadWaitTicks > _headJoinCost);
-                        if (joined) _headJoinCost = joinTicks;
+                        if (joined && !segment.RecordsNothing) _headJoinCost = joinTicks;
                         slice.WatchHead = watchHead = false;
                     }
                     if (joined)
