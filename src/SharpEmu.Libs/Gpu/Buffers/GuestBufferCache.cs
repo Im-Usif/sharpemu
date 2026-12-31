@@ -114,7 +114,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _guest = guest;
         _storeDiff = new StoreDiffUploads(guest);
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
-        scheduler.BeforeMemoryPublication = _faults.LandKeptStores;
+        scheduler.BeforeMemoryPublication = _faults.LandStores;
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
         ZeroConstants = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AddressedFlags, SharpEmu.ShaderCompiler.ShaderCompileRequest.MaxConstantReach * sizeof(uint));
         ZeroConstants.Mapped.Clear();
@@ -1851,12 +1851,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _mustSweep |= _tracker.StopOpeningAhead() || storesFirst;
     }
 
-    internal void NoteDeviceAddressWriter()
+    internal void NoteDeviceAddressWriter() => NoteDeviceAddressWriter(forBindings: false);
+
+    // forBindings: the stores are those of a binding that the host could not size (ShaderProgramInfo.UncountedBuffers).
+    internal void NoteDeviceAddressWriter(bool forBindings)
     {
         _expectsWriter = false;
         _tracker.HasUnreportedStores = true;
-        _faults.NoteDeviceAddressWriter();
+        _faults.NoteDeviceAddressWriter(forBindings);
     }
+
+    internal bool AwaitsBoundStores => _faults.AwaitsBoundStores;
 
     internal void NoteStoresReported() => _tracker.HasUnreportedStores = _expectsWriter || _faults.HasUnpublishedWrites;
 
@@ -2290,8 +2295,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     internal bool CanReadGuest(ulong address, ulong size) => _guest.CanRead(address, size);
 
-    // SHARPEMU_AMM_COVERAGE=0 leaves newly mapped GPU memory to the fault pass again (its first device-address accesses
-    // read zeros and drop stores).
+    // SHARPEMU_AMM_COVERAGE=0 leaves newly mapped GPU memory and what HoldDeviceAddressWindow holds to the fault pass again (its first
+    // device-address accesses read zeros and drop stores).
     internal static bool EagerGpuMemoryCoverage { get; set; } =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_AMM_COVERAGE"), "0", StringComparison.Ordinal);
 
@@ -2346,6 +2351,38 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             cursor = stop;
         }
+    }
+
+    // Where the memory ends that HoldDeviceAddressWindow holds: at most what a fault would bring in, and nothing outside of the mapped spans.
+    internal ulong DeviceAddressWindowEnd(ulong address) =>
+        EagerGpuMemoryCoverage && GpuMemory is { } memory && memory.TryGetSpan(address, out _, out var spanEnd)
+            ? Math.Min(spanEnd, address + DeviceAddressFaultWindow) : 0;
+
+    // The report of a fault comes too late for a store that the next dispatch reads. So where it is known from which address on a program
+    // stores or loads, the pages there get their buffers before it runs. Those that have one keep it.
+    internal void HoldDeviceAddressWindow(ulong address)
+    {
+        for (var end = DeviceAddressWindowEnd(address); address < end;)
+        {
+            if (FindOwner(address, 1) is { } owner)
+            {
+                address = owner.RangeEnd;
+                continue;
+            }
+
+            var next = _registry.FindFirstOverlappingIndex(address);
+            var stop = next < _registry.RegisteredCount ? Math.Min(end, _registry.GetRegisteredAddress(next)) : end;
+            CoverDeviceAddressWindows(address, stop - address);
+            address = stop;
+        }
+    }
+
+    // Whether that has nothing left to do, for a thread that cannot make buffers.
+    internal bool HoldsDeviceAddressWindow(ulong address, BufferSnapshot buffers)
+    {
+        for (var end = DeviceAddressWindowEnd(address); (address = buffers.FindGap(address, end)) < end; address = (address | (CachingPageSize - 1)) + 1)
+            if (_guest.CanRead(address, 1)) return false;
+        return true;
     }
 
     // Uploads every mapped range before a BDA draw; the fault pass runs at the next collection.
@@ -3251,7 +3288,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void ScanBehindDeviceAddressWriters()
     {
         _faults.CountKeptStores();
-        if (_faults.EndsDeviceAddressWriters) ProcessFaultBuffer();
+        if (_faults.ScansHere()) ProcessFaultBuffer();
     }
 
     public void RunGarbageCollector(bool endsFrame = true)
