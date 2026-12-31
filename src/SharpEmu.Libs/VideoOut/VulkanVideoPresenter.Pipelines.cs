@@ -754,7 +754,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_guestMemory.CanRead(address, sizeof(uint)))
                 {
                     _ = _bufferCache.TrySynchronizeCpuRead(address, sizeof(uint),
-                        SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+                        SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead);
                 }
             }
         }
