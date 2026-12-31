@@ -8,6 +8,7 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 // Copies guest bytes into mapped staging memory with a few helper threads; the calling thread copies
 // too. Pieces are taken one at a time and the caller waits only for pieces a helper has taken, so a
 // helper that the guest's threads keep from running costs no more than its share. One thread runs it.
+// The helpers do other work in numbered pieces as well.
 internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount) : IDisposable
 {
     internal readonly record struct Piece(ulong Address, nint Destination, int Length);
@@ -15,14 +16,28 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     internal delegate bool Reader(ulong address, Span<byte> destination);
 
     // One run. A helper that wakes after it ended finds every piece taken and never reads them.
-    private sealed class Job(Piece[] pieces, int count, Reader read)
+    private abstract class Job(int count)
     {
-        public readonly Reader Read = read;
-        public readonly Piece[] Pieces = pieces;
         public readonly int Count = count;
         public int Next;
         public int Done;
         public volatile bool Failed;
+
+        public abstract bool Do(int index);
+    }
+
+    private sealed class CopyJob(Piece[] pieces, int count, Reader read) : Job(count)
+    {
+        public override bool Do(int index) => read(pieces[index].Address, new Span<byte>((void*)pieces[index].Destination, pieces[index].Length));
+    }
+
+    private sealed class WorkJob(int count, Action<int> work) : Job(count)
+    {
+        public override bool Do(int index)
+        {
+            work(index);
+            return true;
+        }
     }
 
     private readonly Reader _readGuest = guest.TryRead;
@@ -37,21 +52,27 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     // Copies the first count pieces, with the helpers when parallel is set. False when a read failed:
     // the caller stages those bytes again where the failure is reported. read replaces the plain read of guest memory; the
     // helpers call it too.
-    public bool Run(Piece[] pieces, int count, bool parallel, Reader? read = null)
+    public bool Run(Piece[] pieces, int count, bool parallel, Reader? read = null) =>
+        Run(new CopyJob(pieces, count, read ?? _readGuest), parallel ? helperCount : 0);
+
+    // The same for any work, given the number of the piece. False when it threw for one of them. helpers: how many threads are called.
+    public bool Run(int count, int helpers, Action<int> work) => Run(new WorkJob(count, work), Math.Min(helpers, helperCount));
+
+    private bool Run(Job job, int helpers)
     {
-        var job = new Job(pieces, count, read ?? _readGuest);
-        if (parallel && helperCount > 0 && count > 1)
+        var count = job.Count;
+        if (helpers > 0 && count > 1)
         {
             lock (_gate)
             {
                 StartHelpers();
                 _job = job;
                 _jobs++;
-                Monitor.PulseAll(_gate);
+                for (; helpers > 0; helpers--) Monitor.Pulse(_gate);
             }
         }
 
-        Copy(job, helper: false);
+        Work(job, helper: false);
         if (Volatile.Read(ref job.Done) != count)
         {
             var spinner = new SpinWait();
@@ -87,15 +108,14 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
         }
     }
 
-    private void Copy(Job job, bool helper)
+    private void Work(Job job, bool helper)
     {
         int index;
         while ((index = Interlocked.Increment(ref job.Next) - 1) < job.Count)
         {
-            var piece = job.Pieces[index];
             try
             {
-                if (!job.Read(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length)))
+                if (!job.Do(index))
                 {
                     job.Failed = true;
                 }
@@ -140,7 +160,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
                 job = _job!;
             }
 
-            Copy(job, helper: true);
+            Work(job, helper: true);
         }
     }
 
