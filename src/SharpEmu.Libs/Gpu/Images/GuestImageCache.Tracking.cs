@@ -842,17 +842,18 @@ public sealed partial class GuestImageCache
 
             if (image.IsGpuModified && IsNestedAliasWrite(image, found, address, size))
             {
+                image.NoteLayersOverwritten(address, size);
                 continue;
             }
 
-            var heldGpuContents = image.IsGpuModified;
-            if (heldGpuContents)
+            if (image.IsGpuModified)
             {
                 image.ClearGpuModified();
+                image.MarkBufferWritesWhole();
             }
 
             image.NoteBufferBytesChanged(address, size);
-            image.MarkBufferModified(ranged: !heldGpuContents);
+            image.MarkBufferModified(ranged: true);
         }
     }
 
@@ -982,6 +983,7 @@ public sealed partial class GuestImageCache
             if (_slots.TryGet(otherIdentifier) is { } other && !ReferenceEquals(other, image))
             {
                 other.NoteBufferBytesChanged(address, size);
+                other.NoteLayersOverwritten(address, size);
             }
         }
     }
@@ -1098,6 +1100,7 @@ public sealed partial class GuestImageCache
             if (image.IsGpuModified)
             {
                 image.MarkRawWriteAfterGpuWrite();
+                image.NoteLayersOverwritten(address, size);
                 continue;
             }
 
@@ -1126,12 +1129,20 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true, includeParked: true))
         {
             var image = _slots[imageIdentifier];
-            if (image.DepthOwner.IsValid || image.IsGpuModified || !image.Overlaps(address, size))
+            if (image.DepthOwner.IsValid || !image.Overlaps(address, size))
             {
                 continue;
             }
 
-            image.MarkBufferModified();
+            if (image.IsGpuModified)
+            {
+                image.NoteLayersOverwritten(address, size);
+                continue;
+            }
+
+            image.MarkBufferWritesWhole();
+            image.NoteBufferBytesChanged(address, size);
+            image.MarkBufferModified(ranged: true);
         }
     }
 
