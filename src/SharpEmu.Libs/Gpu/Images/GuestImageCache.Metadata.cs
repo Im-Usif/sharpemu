@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -1069,6 +1070,11 @@ public sealed partial class GuestImageCache
         if (found.NativeColorClear || found.Kind == SurfaceMetadataKind.Dcc)
             return false;
 
+        return FillMetadata(address, found, word, size, firstSlice);
+    }
+
+    private bool FillMetadata(ulong address, SurfaceMetadata found, uint? word, ulong size, uint firstSlice)
+    {
         var fixedDepth = found is { Kind: SurfaceMetadataKind.HTile, HasStencil: false } && word is { } filled ? FixedHtileDepth(filled) : null;
         var clear = found.Kind != SurfaceMetadataKind.HTile || word is null || HtileReadsAsClear(word.Value) || fixedDepth is not null;
         var slices = found.StaleSliceSize != 0 ? size / found.StaleSliceSize : size >= found.RangeSize ? found.SliceCount : 0;
@@ -1108,6 +1114,27 @@ public sealed partial class GuestImageCache
         found.MaskedDepthClear = false;
         NoteMetadataChange(address, clearOnly: true);
         return clear;
+    }
+
+    // A fill that came before the depth target of its HTile: every layer that holds one word throughout takes it.
+    private void TakeFilledHtile(ulong address, SurfaceMetadata htile)
+    {
+        var size = htile.StaleSliceSize;
+        if (size == 0 || !CanInspectDccKeys(address, htile.RangeSize)) return;
+        var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent((int)size);
+        try
+        {
+            var words = MemoryMarshal.Cast<byte, uint>(bytes.AsSpan(0, (int)size));
+            for (var slice = 0u; slice < htile.SliceCount; slice++)
+            {
+                if (_backing.TryReadBacking(address + slice * size, bytes.AsSpan(0, (int)size)) && !words.ContainsAnyExcept(words[0]))
+                    _ = FillMetadata(address, htile, words[0], size, slice);
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(bytes);
+        }
     }
 
     // The guest can fill a complete layer through its own address while the depth target binds the array's HTile base.
