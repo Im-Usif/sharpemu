@@ -468,12 +468,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         var owner = _registry.FindContainingBuffer(guestAddress, size);
-        if (owner.IsValid)
-        {
-            return owner;
-        }
-
-        return CreateBuffer(guestAddress, size);
+        // Behind the sweep in front of a program that stores through addresses a buffer takes only the pages asked for. Others would come without the bytes of
+        // guest memory, and the next sweep would put those over what the program has stored there.
+        if (!owner.IsValid && !_expectsWriter) owner = OwnBufferAhead(guestAddress, size);
+        return owner.IsValid ? owner : CreateBuffer(guestAddress, size);
     }
 
     // Resolve merges before tessellation captures physical pointers into these allocations.
@@ -1869,7 +1867,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private bool MayHaveUnpublishedDeviceWrite(ulong address, ulong size, BufferSnapshot? snapshot = null, bool recordedWriter = false) =>
         (recordedWriter || _faults.HasUnpublishedWrites) &&
-        (snapshot?.Overlaps(address, size) ?? _registry.HasOverlap(address, size));
+        (snapshot is null ? _registry.HasOverlap(address, size) : snapshot.Overlaps(address, size) || OverlapsAhead(address, size));
 
     private bool CanCopyWordRangesOnHost(ulong destination, ulong size, ulong source, ulong sourceSize,
         BufferSnapshot? snapshot, bool recordedWriter, out ImageRegionInfo destinationRegion)
@@ -2363,6 +2361,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void HoldDeviceAddressWindow(ulong address)
     {
         var end = DeviceAddressWindowEnd(address);
+        OwnBuffersAheadIn(address, end);
         // A page that the sweeps leave alone has a buffer, but nothing in the page table.
         if (address < end && HasLeftPages) _tracker.NoteLeftPagesUsed(address, end - address);
         while (address < end)
@@ -3480,6 +3479,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         StopProtectionThread();
         _disposed = true;
         _tracker.ApplyPendingGpuProtections();
+        DisposeBuffersAhead();
         _registry.Dispose();
         foreach (var arena in _arenas.Values) arena.Release();
         _arenas.Clear();
@@ -4700,6 +4700,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _faults.NoteBuffer(buffer.RangeBegin, buffer.RangeSize);
             _registry.RegisterBuffer(bufferIdentifier, _retirementPolicy.CurrentTick);
             buffer.CacheIdentifier = bufferIdentifier;
+            NoteRegisteredAhead(buffer);
             _registrationGeneration++;
             if (_newOwners.Count == MaxNewOwners) _newOwners.RemoveRange(0, MaxNewOwners / 2);
             _newOwners.Add(new GuestSpan(buffer.RangeBegin, buffer.RangeSize));
@@ -4725,6 +4726,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _bufferPages.Set(buffer.RangeBegin, buffer.RangeSize, covered: false);
             _registry.BeginRetirement(bufferIdentifier);
             buffer.CacheIdentifier = ResourceSlotIdentifier.Invalid;
+            NoteUnregisteredAhead(buffer);
             _unregistrations++;
             _bdaPageTable.Fill(first * sizeof(ulong), sizePages * sizeof(ulong), 0);
         }
@@ -5733,9 +5735,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var mappedAtCreation = !keepsPromotion && AllocatesMappedBuffers && FitsMappedBudget(mergedSize, promotedOverlap);
         var mapped = keepsPromotion || mappedAtCreation;
-        var bufferIdentifier = _registry.AllocateBuffer(new GpuBuffer(
-            _device, _scheduler, mapped ? GpuBufferUsage.MappedDeviceLocal : GpuBufferUsage.DeviceLocal, overlap.Begin,
-            GpuBuffer.AllFlags | BufferUsageFlags.ShaderDeviceAddressBit, mergedSize, allowSlab: !mapped || AllocatesMappedBuffers), overlap.Begin, mergedSize);
+        var bufferIdentifier = _registry.AllocateBuffer(NewStandaloneBuffer(overlap.Begin, mergedSize, mapped), overlap.Begin, mergedSize);
         if (views is not null)
         {
             // The large buffer's overlapped pages are copied into the new buffer; the rest stays where it is, in a view
